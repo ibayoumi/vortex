@@ -1,0 +1,632 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+#include <vortex2.h>
+#include <VX_types.h>
+
+#include "common.h"
+
+#define RT_CHECK(_expr)                                      \
+    do {                                                     \
+        int _ret = (_expr);                                  \
+        if (_ret != 0) {                                     \
+            std::cerr << "Error: '" << #_expr                \
+                      << "' returned " << _ret << std::endl; \
+            cleanup();                                       \
+            return 1;                                        \
+        }                                                    \
+    } while (false)
+
+static vx_device_h device = nullptr;
+static vx_buffer_h scenes_buffer = nullptr;
+static vx_buffer_h rays_buffer = nullptr;
+static vx_buffer_h results_buffer = nullptr;
+static vx_queue_h queue = nullptr;
+static vx_module_h module = nullptr;
+static vx_kernel_h kernel = nullptr;
+
+static void cleanup() {
+    if (device) {
+        if (scenes_buffer) vx_buffer_release(scenes_buffer);
+        if (rays_buffer) vx_buffer_release(rays_buffer);
+        if (results_buffer) vx_buffer_release(results_buffer);
+        if (kernel) vx_kernel_release(kernel);
+        if (module) vx_module_release(module);
+        if (queue) vx_queue_release(queue);
+        vx_device_release(device);
+    }
+}
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kEpsilon = 1.0e-6f;
+constexpr uint32_t kSceneHeaderOffset = 32;
+constexpr uint32_t kSceneBytes =
+    kSceneHeaderOffset +
+    NUM_OBSTACLES * VX_BVH_INSTANCE_STRIDE +
+    VX_BVH_LEAF_HDR_BYTES +
+    VX_BVH_PROC_AABB_BYTES;
+constexpr uint32_t kSceneStride = (kSceneBytes + 63u) & ~63u;
+
+struct mat4_t {
+    float m[4][4];
+};
+
+struct link_ray_t {
+    ray_data_t ray;
+    float radius;
+    uint32_t longitudinal_axis;
+    uint32_t false_positive_axis;
+};
+
+mat4_t identity_matrix() {
+    mat4_t result{};
+    for (uint32_t i = 0; i < 4; ++i)
+        result.m[i][i] = 1.0f;
+    return result;
+}
+
+mat4_t multiply(const mat4_t& a, const mat4_t& b) {
+    mat4_t result{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t j = 0; j < 4; ++j) {
+            for (uint32_t k = 0; k < 4; ++k)
+                result.m[i][j] += a.m[i][k] * b.m[k][j];
+        }
+    }
+    return result;
+}
+
+mat4_t give_dh(float d, float r, float theta, float alpha) {
+    const float ct = std::cos(theta);
+    const float st = std::sin(theta);
+    const float ca = std::cos(alpha);
+    const float sa = std::sin(alpha);
+
+    mat4_t result = identity_matrix();
+
+    result.m[0][0] = ct;
+    result.m[0][1] = -ca * st;
+    result.m[0][2] = sa * st;
+    result.m[0][3] = r * ct;
+
+    result.m[1][0] = st;
+    result.m[1][1] = ca * ct;
+    result.m[1][2] = -sa * ct;
+    result.m[1][3] = r * st;
+
+    result.m[2][0] = 0.0f;
+    result.m[2][1] = sa;
+    result.m[2][2] = ca;
+    result.m[2][3] = d;
+
+    return result;
+}
+
+void set_obb(obb_t& obb, const mat4_t& transform,
+             const float dimensions[3]) {
+    for (uint32_t i = 0; i < 3; ++i) {
+        obb.center[i] = transform.m[i][3];
+        obb.half_extents[i] = dimensions[i] * 0.5f;
+
+        for (uint32_t j = 0; j < 3; ++j)
+            obb.rotation[i * 3 + j] = transform.m[i][j];
+    }
+}
+
+void generate_jaco_obbs(const float q[7], obb_t* obbs) {
+    constexpr float dimensions[7][3] = {
+        {0.100f, 0.091f, 0.160f},
+        {0.494f, 0.083f, 0.053f},
+        {0.250f, 0.064f, 0.100f},
+        {0.072f, 0.064f, 0.096f},
+        {0.084f, 0.066f, 0.100f},
+        {0.092f, 0.116f, 0.110f},
+        {0.084f, 0.089f, 0.1535f}
+    };
+
+    mat4_t base = identity_matrix();
+    base.m[2][3] = dimensions[6][2] * 0.5f;
+    set_obb(obbs[0], base, dimensions[6]);
+
+    const mat4_t dh01 = give_dh(0.1535f, 0.0f, 0.0f, 0.0f);
+    const mat4_t dh1e = give_dh(0.080f, 0.0f, q[1], 0.0f);
+
+    const mat4_t dh12 =
+        give_dh(0.1185f, 0.0f, q[1], -kPi * 0.5f);
+    const mat4_t dh2e =
+        give_dh(-0.029f, 0.206f, q[2], 0.0f);
+
+    const mat4_t dh23 =
+        give_dh(0.0f, 0.410f, q[2], 0.0f);
+    const mat4_t dh3e =
+        give_dh(0.014f, -0.080f, -kPi * 0.5f + q[3],
+                -kPi * 0.5f);
+
+    const mat4_t dh34 =
+        give_dh(0.01125f, 0.0f, q[3], -kPi * 0.5f);
+    const mat4_t dh4e =
+        give_dh(0.207f, 0.0f, q[4], 0.0f);
+
+    const mat4_t dh4ed = multiply(
+        give_dh(0.050f, 0.0f, 0.0f, 0.61f),
+        give_dh(0.0f, 0.014f, -kPi * 0.5f, 0.0f));
+
+    const mat4_t dh45 =
+        give_dh(0.207f + 0.0658f, 0.0f, q[4], kPi + 0.9599f);
+
+    const mat4_t dh5e =
+        give_dh(-0.028f, 0.01968f, kPi * 0.5f, 0.0f);
+    const mat4_t dh5ed =
+        give_dh(-0.050f, 0.010f, -q[5], 0.0f);
+
+    const mat4_t dh56 = multiply(
+        give_dh(-0.028f, 0.01968f, kPi * 0.5f, 0.0f),
+        give_dh(0.0f, 0.0f, -q[5], 0.0f));
+
+    const mat4_t dh6e = multiply(
+        give_dh(0.0f, 0.0f, -kPi * 0.5f, 0.9599f),
+        give_dh(-0.0658f, -0.0343f, kPi * 0.5f, 0.0f));
+
+    const mat4_t dh6ed =
+        give_dh(-0.055f, 0.0f, -q[6], 0.0f);
+
+    const mat4_t transforms[6] = {
+        multiply(dh01, dh1e),
+        multiply(multiply(dh01, dh12), dh2e),
+        multiply(multiply(multiply(dh01, dh12), dh23), dh3e),
+        multiply(
+            multiply(multiply(multiply(dh01, dh12), dh23), dh34),
+            multiply(dh4e, dh4ed)),
+        multiply(
+            multiply(
+                multiply(multiply(dh01, dh12), dh23), dh34),
+            multiply(dh45, multiply(dh5e, dh5ed))),
+        multiply(
+            multiply(
+                multiply(
+                    multiply(multiply(dh01, dh12), dh23), dh34),
+                dh45),
+            multiply(dh56, multiply(dh6e, dh6ed)))
+    };
+
+    for (uint32_t link = 0; link < 6; ++link)
+        set_obb(obbs[link + 1], transforms[link], dimensions[link]);
+}
+
+float abs_float(float value) {
+    return value < 0.0f ? -value : value;
+}
+
+bool obb_aabb_intersects(const obb_t& obb, const aabb_t& aabb) {
+    const float a[3] = {
+        obb.half_extents[0],
+        obb.half_extents[1],
+        obb.half_extents[2]
+    };
+
+    const float b[3] = {
+        (aabb.max_x - aabb.min_x) * 0.5f,
+        (aabb.max_y - aabb.min_y) * 0.5f,
+        (aabb.max_z - aabb.min_z) * 0.5f
+    };
+
+    const float center[3] = {
+        (aabb.min_x + aabb.max_x) * 0.5f,
+        (aabb.min_y + aabb.max_y) * 0.5f,
+        (aabb.min_z + aabb.max_z) * 0.5f
+    };
+
+    const float displacement[3] = {
+        center[0] - obb.center[0],
+        center[1] - obb.center[1],
+        center[2] - obb.center[2]
+    };
+
+    float rotation[3][3];
+    float abs_rotation[3][3];
+    float t[3];
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        t[i] = 0.0f;
+        for (uint32_t j = 0; j < 3; ++j) {
+            rotation[i][j] = obb.rotation[j * 3 + i];
+            abs_rotation[i][j] =
+                abs_float(rotation[i][j]) + kEpsilon;
+            t[i] += displacement[j] * rotation[i][j];
+        }
+    }
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        const float radius_b =
+            b[0] * abs_rotation[i][0] +
+            b[1] * abs_rotation[i][1] +
+            b[2] * abs_rotation[i][2];
+        if (abs_float(t[i]) > a[i] + radius_b)
+            return false;
+    }
+
+    for (uint32_t j = 0; j < 3; ++j) {
+        const float radius_a =
+            a[0] * abs_rotation[0][j] +
+            a[1] * abs_rotation[1][j] +
+            a[2] * abs_rotation[2][j];
+        if (abs_float(displacement[j]) > b[j] + radius_a)
+            return false;
+    }
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t i1 = (i + 1) % 3;
+        const uint32_t i2 = (i + 2) % 3;
+
+        for (uint32_t j = 0; j < 3; ++j) {
+            const uint32_t j1 = (j + 1) % 3;
+            const uint32_t j2 = (j + 2) % 3;
+
+            const float radius_a =
+                a[i1] * abs_rotation[i2][j] +
+                a[i2] * abs_rotation[i1][j];
+
+            const float radius_b =
+                b[j1] * abs_rotation[i][j2] +
+                b[j2] * abs_rotation[i][j1];
+
+            const float projected_distance =
+                abs_float(
+                    t[i2] * rotation[i1][j] -
+                    t[i1] * rotation[i2][j]);
+
+            if (projected_distance > radius_a + radius_b)
+                return false;
+        }
+    }
+
+    return true;
+}
+
+aabb_t make_small_box(const float center[3], float half_size) {
+    return {
+        center[0] - half_size,
+        center[1] - half_size,
+        center[2] - half_size,
+        center[0] + half_size,
+        center[1] + half_size,
+        center[2] + half_size
+    };
+}
+
+link_ray_t make_link_ray(const obb_t& obb) {
+    link_ray_t result{};
+
+    uint32_t longitudinal = 0;
+    for (uint32_t i = 1; i < 3; ++i) {
+        if (obb.half_extents[i] > obb.half_extents[longitudinal])
+            longitudinal = i;
+    }
+
+    uint32_t transverse = (longitudinal + 1) % 3;
+    const uint32_t other = (longitudinal + 2) % 3;
+
+    if (obb.half_extents[other] < obb.half_extents[transverse])
+        transverse = other;
+
+    const uint32_t remaining =
+        3 - longitudinal - transverse;
+
+    float axis[3];
+    for (uint32_t i = 0; i < 3; ++i)
+        axis[i] = obb.rotation[i * 3 + longitudinal];
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        result.ray.direction[i] = axis[i];
+        result.ray.origin[i] =
+            obb.center[i] - axis[i] * obb.half_extents[longitudinal];
+    }
+
+    result.ray.tmin = 0.0f;
+    result.ray.tmax = 2.0f * obb.half_extents[longitudinal];
+
+    result.radius = std::sqrt(
+        obb.half_extents[transverse] * obb.half_extents[transverse] +
+        obb.half_extents[remaining] * obb.half_extents[remaining]);
+
+    result.longitudinal_axis = longitudinal;
+    result.false_positive_axis = transverse;
+    return result;
+}
+
+aabb_t expand_obstacle(const aabb_t& box, float radius) {
+    return {
+        box.min_x - radius,
+        box.min_y - radius,
+        box.min_z - radius,
+        box.max_x + radius,
+        box.max_y + radius,
+        box.max_z + radius
+    };
+}
+
+void emit_instance(uint8_t* out, const aabb_t& expanded,
+                   uint32_t blas_offset, uint32_t obstacle_id) {
+    const float center[3] = {
+        (expanded.min_x + expanded.max_x) * 0.5f,
+        (expanded.min_y + expanded.max_y) * 0.5f,
+        (expanded.min_z + expanded.max_z) * 0.5f
+    };
+
+    const float half[3] = {
+        (expanded.max_x - expanded.min_x) * 0.5f,
+        (expanded.max_y - expanded.min_y) * 0.5f,
+        (expanded.max_z - expanded.min_z) * 0.5f
+    };
+
+    float* xform = reinterpret_cast<float*>(out);
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        for (uint32_t column = 0; column < 4; ++column)
+            xform[axis * 4 + column] = 0.0f;
+
+        xform[axis * 4 + axis] = 1.0f / half[axis];
+        xform[axis * 4 + 3] = -center[axis] / half[axis];
+    }
+
+    *reinterpret_cast<uint32_t*>(out + VX_BVH_INSTANCE_BLAS_OFF) =
+        blas_offset;
+    *reinterpret_cast<uint32_t*>(out + VX_BVH_INSTANCE_CUSTOM_ID) =
+        obstacle_id;
+    *reinterpret_cast<uint32_t*>(out + VX_BVH_INSTANCE_ID_OFFSET) =
+        obstacle_id + 1;
+    *reinterpret_cast<uint32_t*>(out + VX_BVH_INSTANCE_CULL_MASK) =
+        0xffu;
+}
+
+void build_scene(uint8_t* scene_data, const aabb_t* obstacles,
+                 float radius) {
+    std::memset(scene_data, 0, kSceneBytes);
+
+    const uint32_t blas_offset =
+        kSceneHeaderOffset + NUM_OBSTACLES * VX_BVH_INSTANCE_STRIDE;
+
+    uint32_t* header = reinterpret_cast<uint32_t*>(scene_data);
+    header[0] = VX_BVH_SCENE_HDR_BYTES;
+    header[1] = VX_BVH_SCENE_KIND;
+    header[2] = kSceneBytes;
+    header[3] = 2;
+
+    uint32_t* root = reinterpret_cast<uint32_t*>(
+        scene_data + VX_BVH_SCENE_HDR_BYTES);
+    root[0] = VX_BVH_KIND_LEAF_INST |
+              (NUM_OBSTACLES << VX_BVH_COUNT_SHIFT);
+
+    for (uint32_t i = 0; i < NUM_OBSTACLES; ++i) {
+        emit_instance(
+            scene_data + kSceneHeaderOffset +
+                i * VX_BVH_INSTANCE_STRIDE,
+            expand_obstacle(obstacles[i], radius),
+            blas_offset,
+            i);
+    }
+
+    uint32_t* blas_header =
+        reinterpret_cast<uint32_t*>(scene_data + blas_offset);
+    blas_header[0] = VX_BVH_KIND_LEAF_PROC |
+                     (1u << VX_BVH_COUNT_SHIFT);
+
+    float* unit_box = reinterpret_cast<float*>(
+        scene_data + blas_offset + VX_BVH_LEAF_HDR_BYTES);
+
+    unit_box[0] = -1.0f;
+    unit_box[1] = -1.0f;
+    unit_box[2] = -1.0f;
+    unit_box[3] =  1.0f;
+    unit_box[4] =  1.0f;
+    unit_box[5] =  1.0f;
+}
+
+} // namespace
+
+int main() {
+    // Fixed pose: all seven link geometries are reproducible.
+    const float q[7] = {0, 0, 0, 0, 0, 0, 0};
+
+    obb_t obbs[NUM_LINKS] = {};
+    generate_jaco_obbs(q, obbs);
+
+    link_ray_t link_rays[NUM_LINKS] = {};
+    aabb_t obstacles[NUM_LINKS][NUM_OBSTACLES] = {};
+    uint32_t exact_masks[NUM_LINKS] = {};
+    uint32_t expected_masks[NUM_LINKS] = {};
+
+    for (uint32_t link = 0; link < NUM_LINKS; ++link) {
+        link_rays[link] = make_link_ray(obbs[link]);
+
+        const obb_t& obb = obbs[link];
+
+        // A small box centered inside the link must be an exact hit.
+        obstacles[link][0] = make_small_box(obb.center, 0.002f);
+
+        // Offset along a transverse local axis. This box is outside
+        // the OBB but within the conservative centerline expansion.
+        float false_center[3] = {
+            obb.center[0],
+            obb.center[1],
+            obb.center[2]
+        };
+
+        const uint32_t axis = link_rays[link].false_positive_axis;
+        const float offset = obb.half_extents[axis] + 0.010f;
+
+        for (uint32_t i = 0; i < 3; ++i)
+            false_center[i] += obb.rotation[i * 3 + axis] * offset;
+
+        obstacles[link][1] = make_small_box(false_center, 0.001f);
+
+        for (uint32_t obstacle = 0; obstacle < NUM_OBSTACLES; ++obstacle) {
+            if (obb_aabb_intersects(obb, obstacles[link][obstacle]))
+                exact_masks[link] |= (1u << obstacle);
+        }
+
+        // These deliberately constructed cases should yield exactly
+        // one SAT-positive obstacle and two conservative RTU candidates.
+        expected_masks[link] = 0x3u;
+
+        if (exact_masks[link] != 0x1u) {
+            std::cerr << "Host test setup error on link " << link
+                      << ": expected exact mask 0x1, got 0x"
+                      << std::hex << exact_masks[link] << std::dec
+                      << std::endl;
+            return 1;
+        }
+    }
+
+    ray_data_t rays[NUM_LINKS] = {};
+    for (uint32_t link = 0; link < NUM_LINKS; ++link)
+        rays[link] = link_rays[link].ray;
+
+    std::vector<uint8_t> scenes(NUM_LINKS * kSceneStride, 0);
+    for (uint32_t link = 0; link < NUM_LINKS; ++link) {
+        build_scene(
+            scenes.data() + link * kSceneStride,
+            obstacles[link],
+            link_rays[link].radius);
+    }
+
+    kernel_arg_t args = {};
+    args.scene_stride = kSceneStride;
+
+    RT_CHECK(vx_device_open(0, &device));
+
+    vx_queue_info_t queue_info = {
+        sizeof(queue_info), nullptr, VX_QUEUE_PRIORITY_NORMAL, 0
+    };
+    RT_CHECK(vx_queue_create(device, &queue_info, &queue));
+
+    RT_CHECK(vx_buffer_create(
+        device, static_cast<uint32_t>(scenes.size()),
+        VX_MEM_READ, &scenes_buffer));
+    RT_CHECK(vx_buffer_address(scenes_buffer, &args.scenes_addr));
+
+    RT_CHECK(vx_buffer_create(
+        device, sizeof(rays),
+        VX_MEM_READ, &rays_buffer));
+    RT_CHECK(vx_buffer_address(rays_buffer, &args.rays_addr));
+
+    const uint32_t result_count = NUM_LINKS * NUM_RAYS;
+    const uint32_t result_bytes =
+        result_count * sizeof(rtu_result_t);
+
+    RT_CHECK(vx_buffer_create(
+        device, result_bytes, VX_MEM_WRITE, &results_buffer));
+    RT_CHECK(vx_buffer_address(results_buffer, &args.results_addr));
+
+    RT_CHECK(vx_enqueue_write(
+        queue, scenes_buffer, 0, scenes.data(),
+        static_cast<uint32_t>(scenes.size()), 0, nullptr, nullptr));
+
+    RT_CHECK(vx_enqueue_write(
+        queue, rays_buffer, 0, rays,
+        sizeof(rays), 0, nullptr, nullptr));
+
+    RT_CHECK(vx_module_load_file(device, "kernel.vxbin", &module));
+    RT_CHECK(vx_module_get_kernel(module, "main", &kernel));
+
+    std::cout << "Jaco seven-link RTU broadphase"
+              << ": links=" << NUM_LINKS
+              << " obstacles_per_link=" << NUM_OBSTACLES
+              << " lanes_per_link=" << NUM_RAYS
+              << " scene_stride=" << kSceneStride
+              << std::endl;
+
+    vx_launch_info_t launch = {};
+    launch.struct_size = sizeof(launch);
+    launch.kernel = kernel;
+    launch.args_host = &args;
+    launch.args_size = sizeof(args);
+    launch.ndim = 1;
+    launch.grid_dim[0] = NUM_LINKS;
+    launch.block_dim[0] = NUM_RAYS;
+
+    vx_event_h launch_event = nullptr;
+    vx_event_h read_event = nullptr;
+
+    RT_CHECK(vx_enqueue_launch(
+        queue, &launch, 0, nullptr, &launch_event));
+
+    rtu_result_t results[result_count] = {};
+
+    RT_CHECK(vx_enqueue_read(
+        queue, results, results_buffer, 0, result_bytes,
+        1, &launch_event, &read_event));
+
+    RT_CHECK(vx_event_wait_value(
+        read_event, 1, VX_TIMEOUT_INFINITE));
+
+    vx_event_release(read_event);
+    vx_event_release(launch_event);
+
+    int errors = 0;
+
+    for (uint32_t link = 0; link < NUM_LINKS; ++link) {
+        std::cout << "link " << link
+                  << ": longitudinal_axis="
+                  << link_rays[link].longitudinal_axis
+                  << " radius=" << link_rays[link].radius
+                  << " exact_mask=0x" << std::hex
+                  << exact_masks[link]
+                  << " expected_candidates=0x"
+                  << expected_masks[link]
+                  << std::dec << std::endl;
+
+        for (uint32_t lane = 0; lane < NUM_RAYS; ++lane) {
+            const rtu_result_t& result =
+                results[link * NUM_RAYS + lane];
+
+            std::cout << "  lane " << lane
+                      << ": status=" << result.status
+                      << " candidates=" << result.candidate_count
+                      << " mask=0x" << std::hex
+                      << result.candidate_mask << std::dec
+                      << std::endl;
+
+            if (result.status != VX_RT_STS_DONE_MISS) {
+                std::cerr << "    expected DONE_MISS after ignoring candidates"
+                          << std::endl;
+                ++errors;
+            }
+
+            if (result.candidate_mask != expected_masks[link]) {
+                std::cerr << "    unexpected candidate mask"
+                          << std::endl;
+                ++errors;
+            }
+
+            if ((result.candidate_mask & exact_masks[link]) !=
+                exact_masks[link]) {
+                std::cerr << "    broadphase missed an exact SAT collision"
+                          << std::endl;
+                ++errors;
+            }
+
+            if (result.candidate_count != 2) {
+                std::cerr << "    expected two procedural candidates"
+                          << std::endl;
+                ++errors;
+            }
+        }
+    }
+
+    cleanup();
+
+    if (errors != 0) {
+        std::cerr << "FAILED with " << errors << " errors" << std::endl;
+        return 1;
+    }
+
+    std::cout << "PASSED!" << std::endl;
+    return 0;
+}
