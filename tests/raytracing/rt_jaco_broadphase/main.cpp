@@ -440,7 +440,24 @@ void build_scene(uint8_t* scene_data, const aabb_t* obstacles,
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    constexpr uint32_t kDefaultSeed = 0x254A2026u;
+    uint32_t seed = kDefaultSeed;
+
+    if (argc > 2) {
+        std::cerr << "Usage: " << argv[0] << " [seed]" << std::endl;
+        return 1;
+    }
+
+    if (argc == 2) {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(argv[1], &end, 0);
+        if (end == argv[1] || *end != '\0' || parsed > UINT32_MAX) {
+            std::cerr << "Invalid seed: " << argv[1] << std::endl;
+            return 1;
+        }
+        seed = static_cast<uint32_t>(parsed);
+    }
     // Fixed pose: all seven link geometries are reproducible.
     const float q[7] = {0, 0, 0, 0, 0, 0, 0};
 
@@ -452,7 +469,7 @@ int main() {
     uint32_t exact_masks[NUM_LINKS] = {};
 
     // Fixed seed makes every run reproducible.
-    std::mt19937 rng(0x254A2026);
+    std::mt19937 rng(seed);
     std::uniform_real_distribution<float> unit(0.0f, 1.0f);
     std::uniform_real_distribution<float> signed_unit(-1.0f, 1.0f);
 
@@ -609,7 +626,8 @@ int main() {
     RT_CHECK(vx_module_get_kernel(module, "main", &kernel));
 
     std::cout << "Jaco seven-link RTU broadphase"
-              << ": links=" << NUM_LINKS
+              << ": seed=" << seed
+              << " links=" << NUM_LINKS
               << " obstacles_per_link=" << NUM_OBSTACLES
               << " lanes_per_link=" << NUM_RAYS
               << " scene_stride=" << kSceneStride
