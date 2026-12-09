@@ -458,8 +458,24 @@ int main(int argc, char** argv) {
         }
         seed = static_cast<uint32_t>(parsed);
     }
-    // Fixed pose: all seven link geometries are reproducible.
-    const float q[7] = {0, 0, 0, 0, 0, 0, 0};
+    // Sample a reproducible Jaco configuration using representative
+    // joint ranges shared with the collision-detection regression test.
+    std::mt19937 pose_rng(seed);
+
+    std::uniform_real_distribution<float> q1(-kPi, kPi);
+    std::uniform_real_distribution<float> q2(-3.97935067f, 0.83775803f);
+    std::uniform_real_distribution<float> q3(-4.41568301f, 1.274090357f);
+    std::uniform_real_distribution<float> q456(-kPi, kPi);
+
+    const float q[7] = {
+        0.0f,
+        q1(pose_rng),
+        q2(pose_rng),
+        q3(pose_rng),
+        q456(pose_rng),
+        q456(pose_rng),
+        q456(pose_rng)
+    };
 
     obb_t obbs[NUM_LINKS] = {};
     generate_jaco_obbs(q, obbs);
@@ -468,7 +484,7 @@ int main(int argc, char** argv) {
     aabb_t obstacles[NUM_LINKS][NUM_OBSTACLES] = {};
     uint32_t exact_masks[NUM_LINKS] = {};
 
-    // Fixed seed makes every run reproducible.
+    // Seeded obstacle generation keeps every run reproducible.
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> unit(0.0f, 1.0f);
     std::uniform_real_distribution<float> signed_unit(-1.0f, 1.0f);
