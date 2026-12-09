@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <vector>
 
 #include <vortex2.h>
@@ -301,6 +302,15 @@ aabb_t make_small_box(const float center[3], float half_size) {
     };
 }
 
+void obb_local_to_world(const obb_t& obb, const float local[3],
+                        float world[3]) {
+    for (uint32_t i = 0; i < 3; ++i) {
+        world[i] = obb.center[i];
+        for (uint32_t j = 0; j < 3; ++j)
+            world[i] += obb.rotation[i * 3 + j] * local[j];
+    }
+}
+
 link_ray_t make_link_ray(const obb_t& obb) {
     link_ray_t result{};
 
@@ -440,46 +450,109 @@ int main() {
     link_ray_t link_rays[NUM_LINKS] = {};
     aabb_t obstacles[NUM_LINKS][NUM_OBSTACLES] = {};
     uint32_t exact_masks[NUM_LINKS] = {};
-    uint32_t expected_masks[NUM_LINKS] = {};
+
+    // Fixed seed makes every run reproducible.
+    std::mt19937 rng(0x254A2026);
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    std::uniform_real_distribution<float> signed_unit(-1.0f, 1.0f);
 
     for (uint32_t link = 0; link < NUM_LINKS; ++link) {
         link_rays[link] = make_link_ray(obbs[link]);
 
         const obb_t& obb = obbs[link];
+        const link_ray_t& link_ray = link_rays[link];
 
-        // A small box centered inside the link must be an exact hit.
+        // Deterministic exact hit: a small box at the OBB center.
         obstacles[link][0] = make_small_box(obb.center, 0.002f);
 
-        // Offset along a transverse local axis. This box is outside
-        // the OBB but within the conservative centerline expansion.
+        // Deterministic conservative false positive: outside the OBB
+        // along a transverse axis, but inside the expanded ray bounds.
         float false_center[3] = {
-            obb.center[0],
-            obb.center[1],
-            obb.center[2]
+            obb.center[0], obb.center[1], obb.center[2]
         };
-
-        const uint32_t axis = link_rays[link].false_positive_axis;
+        const uint32_t axis = link_ray.false_positive_axis;
         const float offset = obb.half_extents[axis] + 0.010f;
-
         for (uint32_t i = 0; i < 3; ++i)
             false_center[i] += obb.rotation[i * 3 + axis] * offset;
-
         obstacles[link][1] = make_small_box(false_center, 0.001f);
 
-        for (uint32_t obstacle = 0; obstacle < NUM_OBSTACLES; ++obstacle) {
+        // Randomized obstacles: interior, distant, boundary, and nearby.
+        for (uint32_t obstacle = 2;
+             obstacle < NUM_OBSTACLES; ++obstacle) {
+            float local[3] = {};
+            const uint32_t kind = obstacle % 4;
+
+            if (kind == 0) {
+                // Interior: center lies comfortably inside the OBB.
+                for (uint32_t j = 0; j < 3; ++j)
+                    local[j] = signed_unit(rng) *
+                               0.65f * obb.half_extents[j];
+            } else if (kind == 1) {
+                // Distant: beyond one longitudinal endpoint.
+                const float sign = (unit(rng) < 0.5f) ? -1.0f : 1.0f;
+                const uint32_t longitudinal =
+                    link_ray.longitudinal_axis;
+                local[longitudinal] = sign *
+                    (obb.half_extents[longitudinal] +
+                     2.0f * link_ray.radius + 0.10f +
+                     0.30f * unit(rng));
+                for (uint32_t j = 0; j < 3; ++j) {
+                    if (j != longitudinal)
+                        local[j] = signed_unit(rng) *
+                                   obb.half_extents[j];
+                }
+            } else if (kind == 2) {
+                // Near an OBB face, with a small randomized offset.
+                const uint32_t boundary_axis = obstacle % 3;
+                const float sign =
+                    (unit(rng) < 0.5f) ? -1.0f : 1.0f;
+                local[boundary_axis] = sign *
+                    (obb.half_extents[boundary_axis] +
+                     0.020f * signed_unit(rng));
+                for (uint32_t j = 0; j < 3; ++j) {
+                    if (j != boundary_axis)
+                        local[j] = signed_unit(rng) *
+                                   0.80f * obb.half_extents[j];
+                }
+            } else {
+                // Nearby transverse placement: often a broadphase
+                // candidate, with SAT deciding whether it truly overlaps.
+                const uint32_t transverse =
+                    link_ray.false_positive_axis;
+                const float sign =
+                    (unit(rng) < 0.5f) ? -1.0f : 1.0f;
+                local[transverse] = sign *
+                    (obb.half_extents[transverse] +
+                     (0.002f + 0.70f * link_ray.radius * unit(rng)));
+                for (uint32_t j = 0; j < 3; ++j) {
+                    if (j != transverse)
+                        local[j] = signed_unit(rng) *
+                                   0.50f * obb.half_extents[j];
+                }
+            }
+
+            float world[3];
+            obb_local_to_world(obb, local, world);
+            const float half_size = 0.001f + 0.004f * unit(rng);
+            obstacles[link][obstacle] =
+                make_small_box(world, half_size);
+        }
+
+        // CPU SAT reference for all obstacles.
+        for (uint32_t obstacle = 0;
+             obstacle < NUM_OBSTACLES; ++obstacle) {
             if (obb_aabb_intersects(obb, obstacles[link][obstacle]))
                 exact_masks[link] |= (1u << obstacle);
         }
 
-        // These deliberately constructed cases should yield exactly
-        // one SAT-positive obstacle and two conservative RTU candidates.
-        expected_masks[link] = 0x3u;
-
-        if (exact_masks[link] != 0x1u) {
+        // Preserve the two deterministic regression expectations.
+        if ((exact_masks[link] & 0x1u) == 0 ||
+            (exact_masks[link] & 0x2u) != 0) {
             std::cerr << "Host test setup error on link " << link
-                      << ": expected exact mask 0x1, got 0x"
+                      << ": deterministic obstacles have unexpected "
+                      << "SAT results (mask=0x"
                       << std::hex << exact_masks[link] << std::dec
-                      << std::endl;
+                      << ")" << std::endl;
             return 1;
         }
     }
@@ -570,17 +643,25 @@ int main() {
     vx_event_release(launch_event);
 
     int errors = 0;
+    uint32_t total_exact_hits = 0;
+    uint32_t total_true_positives = 0;
+    uint32_t total_candidates = 0;
+    uint32_t total_false_positives = 0;
 
     for (uint32_t link = 0; link < NUM_LINKS; ++link) {
+        const uint32_t exact_count =
+            static_cast<uint32_t>(__builtin_popcount(exact_masks[link]));
+
         std::cout << "link " << link
                   << ": longitudinal_axis="
                   << link_rays[link].longitudinal_axis
                   << " radius=" << link_rays[link].radius
+                  << " exact_hits=" << exact_count
                   << " exact_mask=0x" << std::hex
-                  << exact_masks[link]
-                  << " expected_candidates=0x"
-                  << expected_masks[link]
-                  << std::dec << std::endl;
+                  << exact_masks[link] << std::dec
+                  << std::endl;
+
+        const rtu_result_t& reference = results[link * NUM_RAYS];
 
         for (uint32_t lane = 0; lane < NUM_RAYS; ++lane) {
             const rtu_result_t& result =
@@ -599,12 +680,15 @@ int main() {
                 ++errors;
             }
 
-            if (result.candidate_mask != expected_masks[link]) {
-                std::cerr << "    unexpected candidate mask"
-                          << std::endl;
+            // All lanes in this warp should observe the same traversal.
+            if (result.status != reference.status ||
+                result.candidate_mask != reference.candidate_mask ||
+                result.candidate_count != reference.candidate_count) {
+                std::cerr << "    RTU lane results disagree" << std::endl;
                 ++errors;
             }
 
+            // Broadphase must include every exact SAT collision.
             if ((result.candidate_mask & exact_masks[link]) !=
                 exact_masks[link]) {
                 std::cerr << "    broadphase missed an exact SAT collision"
@@ -612,13 +696,59 @@ int main() {
                 ++errors;
             }
 
-            if (result.candidate_count != 2) {
-                std::cerr << "    expected two procedural candidates"
+            // Each obstacle should be reported at most once.
+            const uint32_t unique_candidates =
+                static_cast<uint32_t>(
+                    __builtin_popcount(result.candidate_mask));
+            if (result.candidate_count != unique_candidates) {
+                std::cerr << "    candidate count does not match unique IDs"
+                          << std::endl;
+                ++errors;
+            }
+
+            // The two deterministic cases must remain present.
+            if ((result.candidate_mask & 0x3u) != 0x3u) {
+                std::cerr << "    deterministic candidates are missing"
                           << std::endl;
                 ++errors;
             }
         }
+
+        // Accumulate once per link, not once per RTU lane.
+        const uint32_t candidate_mask = reference.candidate_mask;
+        const uint32_t true_positives =
+            static_cast<uint32_t>(
+                __builtin_popcount(candidate_mask & exact_masks[link]));
+        const uint32_t false_positives =
+            static_cast<uint32_t>(
+                __builtin_popcount(candidate_mask & ~exact_masks[link]));
+        const uint32_t candidate_count =
+            static_cast<uint32_t>(__builtin_popcount(candidate_mask));
+
+        total_exact_hits += exact_count;
+        total_true_positives += true_positives;
+        total_candidates += candidate_count;
+        total_false_positives += false_positives;
+
+        const float precision = candidate_count
+            ? static_cast<float>(true_positives) / candidate_count
+            : 1.0f;
+
+        std::cout << "  broadphase: true_positives=" << true_positives
+                  << " false_positives=" << false_positives
+                  << " precision=" << precision
+                  << std::endl;
     }
+
+    const float overall_precision = total_candidates
+        ? static_cast<float>(total_true_positives) / total_candidates
+        : 1.0f;
+
+    std::cout << "aggregate: exact_hits=" << total_exact_hits
+              << " candidates=" << total_candidates
+              << " false_positives=" << total_false_positives
+              << " precision=" << overall_precision
+              << std::endl;
 
     cleanup();
 

@@ -19,7 +19,7 @@
 #define VX_BVH_COUNT_SHIFT         8
 
 #define NUM_LINKS      7
-#define NUM_OBSTACLES  2
+#define NUM_OBSTACLES  32
 #define NUM_RAYS       4
 
 typedef struct {

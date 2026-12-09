@@ -9,6 +9,7 @@ SRC_DIR := $(VORTEX_HOME)/tests/raytracing/$(PROJECT)
 
 SRCS := $(SRC_DIR)/main.cpp
 VX_SRCS := $(SRC_DIR)/kernel.cpp
+VX_HDRS := $(SRC_DIR)/common.h
 
 KERNEL_LIB := vortex2
 
