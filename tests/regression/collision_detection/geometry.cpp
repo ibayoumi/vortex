@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -410,7 +411,8 @@ geometry_result_t cpu_geometry_check(
 int run_geometry_mode(
     const char* kernel_file,
     uint32_t num_motions,
-    uint32_t num_obstacles) {
+    uint32_t num_obstacles,
+    bool use_shared_memory) {
 
     const size_t obbs_buf_size =
         static_cast<size_t>(num_motions) *
@@ -438,6 +440,39 @@ int run_geometry_mode(
 
     vx_device_h dev = nullptr;
     CHECK(vx_device_open(0, &dev));
+
+    uint32_t shared_bytes = 0;
+    if (use_shared_memory) {
+        const uint64_t requested_bytes =
+            static_cast<uint64_t>(num_obstacles) * sizeof(aabb_t);
+
+        constexpr uint64_t kLmemAllocationBlockSize = 64;
+        const uint64_t aligned_bytes =
+            (requested_bytes + kLmemAllocationBlockSize - 1) &
+            ~(kLmemAllocationBlockSize - 1);
+
+        uint64_t local_mem_capacity = 0;
+        CHECK(vx_device_query(
+            dev, VX_CAPS_LOCAL_MEM_SIZE, &local_mem_capacity));
+
+        std::cout << "Geometry shared memory:"
+                  << " requested_bytes=" << requested_bytes
+                  << " aligned_bytes=" << aligned_bytes
+                  << " device_capacity=" << local_mem_capacity
+                  << std::endl;
+
+        if (aligned_bytes > std::numeric_limits<uint32_t>::max() ||
+            aligned_bytes > local_mem_capacity) {
+            std::cerr
+                << "Shared-memory geometry request exceeds the "
+                << "device local-memory capacity."
+                << std::endl;
+            vx_device_release(dev);
+            return 1;
+        }
+
+        shared_bytes = static_cast<uint32_t>(requested_bytes);
+    }
 
     vx_queue_info_t qi = {
         sizeof(qi), nullptr, VX_QUEUE_PRIORITY_NORMAL, 0
@@ -469,6 +504,7 @@ int run_geometry_mode(
     kernel_arg.mode = KERNEL_MODE_GEOMETRY;
     kernel_arg.num_motions = num_motions;
     kernel_arg.num_obstacles = num_obstacles;
+    kernel_arg.geometry_shared = use_shared_memory ? 1u : 0u;
 
     CHECK(vx_buffer_address(
         obbs_buf, &kernel_arg.obbs_addr));
@@ -503,6 +539,12 @@ int run_geometry_mode(
     li.ndim = 1;
     li.grid_dim[0] = grid[0];
     li.block_dim[0] = block[0];
+    li.lmem_size = shared_bytes;
+
+    std::cout << "Geometry memory mode: "
+              << (use_shared_memory ? "shared" : "global")
+              << " (lmem_size=" << li.lmem_size << " bytes)"
+              << std::endl;
 
     int errors = 0;
 

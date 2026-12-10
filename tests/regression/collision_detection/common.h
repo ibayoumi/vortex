@@ -114,6 +114,9 @@ typedef struct {
     uint64_t obbs_addr;
     uint64_t geometry_obstacles_addr;
     uint64_t geometry_results_addr;
+
+    // Jaco geometry workload options.
+    uint32_t geometry_shared;
 } kernel_arg_t;
 
 #endif

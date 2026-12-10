@@ -25,6 +25,7 @@ namespace {
 const char* kernel_file = "kernel.vxbin";
 const char* trace_file = nullptr;
 bool geometry_mode = false;
+bool geometry_shared = false;
 
 uint32_t num_motions = 16;
 uint32_t poses_per_motion = 8;
@@ -74,7 +75,7 @@ float parse_float(const char* value, const char* name) {
 void parse_args(int argc, char** argv) {
     int c;
 
-    while ((c = getopt(argc, argv, "n:p:o:k:t:gcab:w:s:u:r:h")) != -1) {
+    while ((c = getopt(argc, argv, "n:p:o:k:t:gmcab:w:s:u:r:h")) != -1) {
         switch (c) {
             case 'n':
                 num_motions = parse_count(optarg, "-n");
@@ -98,6 +99,10 @@ void parse_args(int argc, char** argv) {
 
             case 'g':
                 geometry_mode = true;
+                break;
+
+            case 'm':
+                geometry_shared = true;
                 break;
 
             case 'c':
@@ -133,7 +138,7 @@ void parse_args(int argc, char** argv) {
                 std::cout
                     << "Usage: [-k kernel] [-n motions] "
                     << "[-p poses_per_motion] [-o obstacles] "
-                    << "[-t trace_file] [-g] [-c] [-a | -b benchmark] "
+                    << "[-t trace_file] [-g] [-m] [-c] [-a | -b benchmark] "
                     << "[-w slots] [-s threshold] "
                     << "[-u update_probability] [-r seed] [-h]"
                     << std::endl;
@@ -151,6 +156,12 @@ void parse_args(int argc, char** argv) {
             << "At least 3 poses per motion are required for "
             << "the intermediate/final collision test cases."
             << std::endl;
+        std::exit(1);
+    }
+
+    if (geometry_shared && !geometry_mode) {
+        std::cerr << "Shared-memory geometry mode (-m) requires -g."
+                  << std::endl;
         std::exit(1);
     }
 
@@ -569,14 +580,16 @@ void build_coord_ordered_queries(
 int run_geometry_mode(
     const char* kernel_file,
     uint32_t num_motions,
-    uint32_t num_obstacles);
+    uint32_t num_obstacles,
+    bool use_shared_memory);
 
 int main(int argc, char** argv) {
     parse_args(argc, argv);
 
     if (geometry_mode) {
         return run_geometry_mode(
-            kernel_file, num_motions, num_obstacles);
+            kernel_file, num_motions, num_obstacles,
+            geometry_shared);
     }
 
     const uint32_t requested_num_motions = num_motions;

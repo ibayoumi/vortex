@@ -641,7 +641,8 @@ static inline coord_result_t coord_simulate_motion(
 
 static __attribute__((noinline)) void geometry_mode(
     kernel_arg_t* __UNIFORM__ arg,
-    uint32_t motion_id) {
+    uint32_t motion_id,
+    const aabb_t* obstacles) {
 
     if (motion_id >= arg->num_motions) {
         return;
@@ -649,10 +650,6 @@ static __attribute__((noinline)) void geometry_mode(
 
     auto obbs =
         reinterpret_cast<const obb_t*>(arg->obbs_addr);
-
-    auto obstacles =
-        reinterpret_cast<const aabb_t*>(
-            arg->geometry_obstacles_addr);
 
     auto results =
         reinterpret_cast<geometry_result_t*>(
@@ -896,7 +893,27 @@ __kernel void kernel_main(kernel_arg_t* __UNIFORM__ arg) {
     }
 
     if (arg->mode == KERNEL_MODE_GEOMETRY) {
-        geometry_mode(arg, motion_id);
+        auto obstacles =
+            reinterpret_cast<const aabb_t*>(
+                arg->geometry_obstacles_addr);
+
+        if (arg->geometry_shared) {
+            auto shared_obstacles =
+                reinterpret_cast<aabb_t*>(__local_mem());
+
+            // All CTA threads participate, including padded threads whose
+            // motion_id is outside the workload.
+            for (uint32_t i = threadIdx.x;
+                 i < arg->num_obstacles;
+                 i += blockDim.x) {
+                shared_obstacles[i] = obstacles[i];
+            }
+
+            __syncthreads();
+            obstacles = shared_obstacles;
+        }
+
+        geometry_mode(arg, motion_id, obstacles);
         return;
     }
 
