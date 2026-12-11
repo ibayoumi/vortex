@@ -67,6 +67,7 @@ struct mat4_t {
 struct link_ray_t {
     ray_data_t ray;
     float radius;
+    float expansion[3];
     uint32_t longitudinal_axis;
     uint32_t false_positive_axis;
 };
@@ -351,19 +352,29 @@ link_ray_t make_link_ray(const obb_t& obb) {
         obb.half_extents[transverse] * obb.half_extents[transverse] +
         obb.half_extents[remaining] * obb.half_extents[remaining]);
 
+    for (uint32_t i = 0; i < 3; ++i) {
+        result.expansion[i] =
+            std::fabs(obb.rotation[i * 3 + transverse]) *
+                obb.half_extents[transverse] +
+            std::fabs(obb.rotation[i * 3 + remaining]) *
+                obb.half_extents[remaining];
+    }
+
     result.longitudinal_axis = longitudinal;
     result.false_positive_axis = transverse;
     return result;
 }
 
-aabb_t expand_obstacle(const aabb_t& box, float radius) {
+aabb_t expand_obstacle(
+    const aabb_t& box,
+    const float expansion[3]) {
     return {
-        box.min_x - radius,
-        box.min_y - radius,
-        box.min_z - radius,
-        box.max_x + radius,
-        box.max_y + radius,
-        box.max_z + radius
+        box.min_x - expansion[0],
+        box.min_y - expansion[1],
+        box.min_z - expansion[2],
+        box.max_x + expansion[0],
+        box.max_y + expansion[1],
+        box.max_z + expansion[2]
     };
 }
 
@@ -401,7 +412,7 @@ void emit_instance(uint8_t* out, const aabb_t& expanded,
 }
 
 void build_scene(uint8_t* scene_data, const aabb_t* obstacles,
-                 float radius) {
+                 const float expansion[3]) {
     std::memset(scene_data, 0, kSceneBytes);
 
     const uint32_t blas_offset =
@@ -422,7 +433,7 @@ void build_scene(uint8_t* scene_data, const aabb_t* obstacles,
         emit_instance(
             scene_data + kSceneHeaderOffset +
                 i * VX_BVH_INSTANCE_STRIDE,
-            expand_obstacle(obstacles[i], radius),
+            expand_obstacle(obstacles[i], expansion),
             blas_offset,
             i);
     }
@@ -635,7 +646,7 @@ int main(int argc, char** argv) {
         build_scene(
             scenes.data() + link * kSceneStride,
             obstacles[link],
-            link_rays[link].radius);
+            link_rays[link].expansion);
     }
 
     kernel_arg_t args = {};
@@ -907,9 +918,11 @@ int main(int argc, char** argv) {
                 ++errors;
             }
 
-            // The two deterministic cases must remain present.
-            if ((result.candidate_mask & 0x3u) != 0x3u) {
-                std::cerr << "    deterministic candidates are missing"
+            // The deterministic exact hit must remain a candidate.
+            // The tighter projected expansion may correctly reject the
+            // deterministic false-positive case (obstacle 1).
+            if ((result.candidate_mask & 0x1u) != 0x1u) {
+                std::cerr << "    deterministic exact-hit candidate is missing"
                           << std::endl;
                 ++errors;
             }
