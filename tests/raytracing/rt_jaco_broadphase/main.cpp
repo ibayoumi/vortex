@@ -27,6 +27,8 @@ static vx_device_h device = nullptr;
 static vx_buffer_h scenes_buffer = nullptr;
 static vx_buffer_h rays_buffer = nullptr;
 static vx_buffer_h results_buffer = nullptr;
+static vx_buffer_h obbs_buffer = nullptr;
+static vx_buffer_h obstacles_buffer = nullptr;
 static vx_queue_h queue = nullptr;
 static vx_module_h module = nullptr;
 static vx_kernel_h kernel = nullptr;
@@ -36,9 +38,12 @@ static void cleanup() {
         if (scenes_buffer) vx_buffer_release(scenes_buffer);
         if (rays_buffer) vx_buffer_release(rays_buffer);
         if (results_buffer) vx_buffer_release(results_buffer);
+        if (obbs_buffer) vx_buffer_release(obbs_buffer);
+        if (obstacles_buffer) vx_buffer_release(obstacles_buffer);
         if (kernel) vx_kernel_release(kernel);
         if (module) vx_module_release(module);
         if (queue) vx_queue_release(queue);
+        vx_device_dump_perf(device, stdout);
         vx_device_release(device);
     }
 }
@@ -443,21 +448,41 @@ void build_scene(uint8_t* scene_data, const aabb_t* obstacles,
 int main(int argc, char** argv) {
     constexpr uint32_t kDefaultSeed = 0x254A2026u;
     uint32_t seed = kDefaultSeed;
+    uint32_t mode = MODE_RTU;
+    bool seed_provided = false;
 
-    if (argc > 2) {
-        std::cerr << "Usage: " << argv[0] << " [seed]" << std::endl;
+    if (argc > 3) {
+        std::cerr << "Usage: " << argv[0] << " [--sat] [seed]"
+                  << std::endl;
         return 1;
     }
 
-    if (argc == 2) {
-        char* end = nullptr;
-        const unsigned long parsed = std::strtoul(argv[1], &end, 0);
-        if (end == argv[1] || *end != '\0' || parsed > UINT32_MAX) {
-            std::cerr << "Invalid seed: " << argv[1] << std::endl;
-            return 1;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--sat") == 0) {
+            mode = MODE_SAT;
+        } else {
+            if (seed_provided) {
+                std::cerr << "Unexpected argument: " << argv[i]
+                          << std::endl;
+                return 1;
+            }
+
+            char* end = nullptr;
+            const unsigned long parsed =
+                std::strtoul(argv[i], &end, 0);
+
+            if (end == argv[i] || *end != '\0' ||
+                parsed > UINT32_MAX) {
+                std::cerr << "Invalid argument/seed: " << argv[i]
+                          << std::endl;
+                return 1;
+            }
+
+            seed = static_cast<uint32_t>(parsed);
+            seed_provided = true;
         }
-        seed = static_cast<uint32_t>(parsed);
     }
+
     // Sample a reproducible Jaco configuration using representative
     // joint ranges shared with the collision-detection regression test.
     std::mt19937 pose_rng(seed);
@@ -590,6 +615,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Flatten the same seeded geometry for the exhaustive GPU SAT mode.
+    std::vector<obb_t> sat_obbs(obbs, obbs + NUM_LINKS);
+    std::vector<aabb_t> sat_obstacles;
+    sat_obstacles.reserve(NUM_LINKS * NUM_OBSTACLES);
+    for (uint32_t link = 0; link < NUM_LINKS; ++link) {
+        sat_obstacles.insert(
+            sat_obstacles.end(),
+            obstacles[link],
+            obstacles[link] + NUM_OBSTACLES);
+    }
+
     ray_data_t rays[NUM_LINKS] = {};
     for (uint32_t link = 0; link < NUM_LINKS; ++link)
         rays[link] = link_rays[link].ray;
@@ -604,6 +640,7 @@ int main(int argc, char** argv) {
 
     kernel_arg_t args = {};
     args.scene_stride = kSceneStride;
+    args.mode = mode;
 
     RT_CHECK(vx_device_open(0, &device));
 
@@ -622,6 +659,22 @@ int main(int argc, char** argv) {
         VX_MEM_READ, &rays_buffer));
     RT_CHECK(vx_buffer_address(rays_buffer, &args.rays_addr));
 
+    if (mode == MODE_SAT) {
+        const uint32_t obbs_bytes = static_cast<uint32_t>(
+            sat_obbs.size() * sizeof(obb_t));
+        const uint32_t obstacles_bytes = static_cast<uint32_t>(
+            sat_obstacles.size() * sizeof(aabb_t));
+
+        RT_CHECK(vx_buffer_create(
+            device, obbs_bytes, VX_MEM_READ, &obbs_buffer));
+        RT_CHECK(vx_buffer_address(obbs_buffer, &args.obbs_addr));
+
+        RT_CHECK(vx_buffer_create(
+            device, obstacles_bytes, VX_MEM_READ, &obstacles_buffer));
+        RT_CHECK(vx_buffer_address(
+            obstacles_buffer, &args.obstacles_addr));
+    }
+
     const uint32_t result_count = NUM_LINKS * NUM_RAYS;
     const uint32_t result_bytes =
         result_count * sizeof(rtu_result_t);
@@ -638,10 +691,26 @@ int main(int argc, char** argv) {
         queue, rays_buffer, 0, rays,
         sizeof(rays), 0, nullptr, nullptr));
 
+    if (mode == MODE_SAT) {
+        RT_CHECK(vx_enqueue_write(
+            queue, obbs_buffer, 0, sat_obbs.data(),
+            static_cast<uint32_t>(
+                sat_obbs.size() * sizeof(obb_t)),
+            0, nullptr, nullptr));
+
+        RT_CHECK(vx_enqueue_write(
+            queue, obstacles_buffer, 0, sat_obstacles.data(),
+            static_cast<uint32_t>(
+                sat_obstacles.size() * sizeof(aabb_t)),
+            0, nullptr, nullptr));
+    }
+
     RT_CHECK(vx_module_load_file(device, "kernel.vxbin", &module));
     RT_CHECK(vx_module_get_kernel(module, "main", &kernel));
 
-    std::cout << "Jaco seven-link RTU broadphase"
+    std::cout << (mode == MODE_SAT
+                      ? "Jaco seven-link exhaustive GPU SAT"
+                      : "Jaco seven-link RTU broadphase")
               << ": seed=" << seed
               << " links=" << NUM_LINKS
               << " obstacles_per_link=" << NUM_OBSTACLES
@@ -675,6 +744,104 @@ int main(int argc, char** argv) {
 
     vx_event_release(read_event);
     vx_event_release(launch_event);
+
+    if (mode == MODE_SAT) {
+        int sat_errors = 0;
+        uint32_t total_sat_hits = 0;
+
+        for (uint32_t link = 0; link < NUM_LINKS; ++link) {
+            uint32_t merged_mask = 0;
+            uint32_t merged_count = 0;
+
+            std::cout << "link " << link
+                      << ": CPU exact_mask=0x" << std::hex
+                      << exact_masks[link] << std::dec << std::endl;
+
+            for (uint32_t lane = 0; lane < NUM_RAYS; ++lane) {
+                const rtu_result_t& result =
+                    results[link * NUM_RAYS + lane];
+
+                uint32_t expected_lane_mask = 0;
+                for (uint32_t obstacle = lane;
+                     obstacle < NUM_OBSTACLES;
+                     obstacle += NUM_RAYS) {
+                    expected_lane_mask |= (1u << obstacle);
+                }
+
+                const uint32_t lane_hits =
+                    static_cast<uint32_t>(
+                        __builtin_popcount(result.candidate_mask));
+
+                std::cout << "  lane " << lane
+                          << ": status=" << result.status
+                          << " hits=" << result.candidate_count
+                          << " mask=0x" << std::hex
+                          << result.candidate_mask << std::dec
+                          << std::endl;
+
+                if (result.status != VX_RT_STS_DONE_MISS) {
+                    std::cerr << "    unexpected SAT lane status"
+                              << std::endl;
+                    ++sat_errors;
+                }
+
+                if ((result.candidate_mask & ~expected_lane_mask) != 0) {
+                    std::cerr << "    lane tested an obstacle assigned "
+                              << "to another lane" << std::endl;
+                    ++sat_errors;
+                }
+
+                if (result.candidate_count != lane_hits) {
+                    std::cerr << "    lane hit count does not match mask"
+                              << std::endl;
+                    ++sat_errors;
+                }
+
+                if ((merged_mask & result.candidate_mask) != 0) {
+                    std::cerr << "    SAT lanes produced overlapping masks"
+                              << std::endl;
+                    ++sat_errors;
+                }
+
+                merged_mask |= result.candidate_mask;
+                merged_count += result.candidate_count;
+            }
+
+            if (merged_mask != exact_masks[link]) {
+                std::cerr << "  GPU SAT mismatch: GPU mask=0x"
+                          << std::hex << merged_mask
+                          << " CPU mask=0x" << exact_masks[link]
+                          << std::dec << std::endl;
+                ++sat_errors;
+            }
+
+            if (merged_count !=
+                static_cast<uint32_t>(
+                    __builtin_popcount(exact_masks[link]))) {
+                std::cerr << "  merged SAT hit count mismatch"
+                          << std::endl;
+                ++sat_errors;
+            }
+
+            total_sat_hits += merged_count;
+        }
+
+        std::cout << "SAT aggregate: exact_hits=" << total_sat_hits
+                  << " total_tests="
+                  << NUM_LINKS * NUM_OBSTACLES
+                  << " errors=" << sat_errors << std::endl;
+
+        cleanup();
+
+        if (sat_errors != 0) {
+            std::cerr << "SAT FAILED with " << sat_errors
+                      << " errors" << std::endl;
+            return 1;
+        }
+
+        std::cout << "SAT PASSED!" << std::endl;
+        return 0;
+    }
 
     int errors = 0;
     uint32_t total_exact_hits = 0;

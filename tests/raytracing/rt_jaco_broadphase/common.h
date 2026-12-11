@@ -22,6 +22,9 @@
 #define NUM_OBSTACLES  32
 #define NUM_RAYS       4
 
+#define MODE_RTU 0
+#define MODE_SAT 1
+
 typedef struct {
     float min_x, min_y, min_z;
     float max_x, max_y, max_z;
@@ -50,7 +53,10 @@ typedef struct {
     uint64_t scenes_addr;
     uint64_t rays_addr;
     uint64_t results_addr;
+    uint64_t obbs_addr;
+    uint64_t obstacles_addr;
     uint32_t scene_stride;
+    uint32_t mode;
 } kernel_arg_t;
 
 #endif

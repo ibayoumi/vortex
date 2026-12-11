@@ -1,16 +1,51 @@
-
 #include <vx_spawn2.h>
 #include <vx_raytrace.h>
 
 #include "common.h"
+#include "sat_helper.h"
 
 __kernel void kernel_main(kernel_arg_t* arg) {
     const uint32_t tid = threadIdx.x;
     const uint32_t link = blockIdx.x;
 
-    if (tid >= NUM_RAYS || link >= NUM_LINKS)
+    if (link >= NUM_LINKS || tid >= NUM_RAYS)
         return;
 
+    rtu_result_t* results =
+        reinterpret_cast<rtu_result_t*>(
+            static_cast<uintptr_t>(arg->results_addr));
+
+    // Exhaustive GPU SAT: four lanes each test eight obstacles.
+    if (arg->mode == MODE_SAT) {
+        const obb_t* obbs =
+            reinterpret_cast<const obb_t*>(
+                static_cast<uintptr_t>(arg->obbs_addr));
+
+        const aabb_t* obstacles =
+            reinterpret_cast<const aabb_t*>(
+                static_cast<uintptr_t>(arg->obstacles_addr));
+
+        uint32_t mask = 0;
+        uint32_t count = 0;
+
+        for (uint32_t obstacle = tid;
+             obstacle < NUM_OBSTACLES;
+             obstacle += NUM_RAYS) {
+            const uint32_t index = link * NUM_OBSTACLES + obstacle;
+
+            if (obb_aabb_intersects(obbs[link], obstacles[index])) {
+                mask |= (1u << obstacle);
+                ++count;
+            }
+        }
+
+        results[link * NUM_RAYS + tid].status = VX_RT_STS_DONE_MISS;
+        results[link * NUM_RAYS + tid].candidate_mask = mask;
+        results[link * NUM_RAYS + tid].candidate_count = count;
+        return;
+    }
+
+    // Existing RTU broad-phase path.
     const ray_data_t* rays =
         reinterpret_cast<const ray_data_t*>(
             static_cast<uintptr_t>(arg->rays_addr));
@@ -59,12 +94,7 @@ __kernel void kernel_main(kernel_arg_t* arg) {
             handle, VX_RT_CB_IGNORE, 0.0f, 0u, &hit);
     }
 
-    rtu_result_t* results =
-        reinterpret_cast<rtu_result_t*>(
-            static_cast<uintptr_t>(arg->results_addr));
-
     results[link * NUM_RAYS + tid].status = status;
     results[link * NUM_RAYS + tid].candidate_mask = candidate_mask;
     results[link * NUM_RAYS + tid].candidate_count = candidate_count;
 }
-
